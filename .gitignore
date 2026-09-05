@@ -35,3 +35,8 @@ keystore/
 # Python verification/runtime files
 __pycache__/
 *.py[cod]
+
+# Local packaging and Codex workspace files
+/module-output/
+/work/
+/outputs/
