@@ -1,0 +1,969 @@
+name: Android CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'app/**'
+      - 'app-process/**'
+      - 'baselineprofile/**'
+      - 'build-plugins/**'
+      - 'gradle/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/**'
+      - '.github/scripts/**'
+  schedule:
+    # One daily freshness check; avoid overlapping upstream/API work.
+    - cron: '30 17 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'PackageInstaller release to run'
+        required: true
+        default: 'preview-release'
+        type: choice
+        options:
+          - preview-release
+          - stable-release
+          - unstable-release
+          - all-release
+      source_repository:
+        description: 'Repository to build PackageInstaller APKs from; defaults to upstream for freshness'
+        required: false
+        default: 'wxxsfxyzm/InstallerX-Revived'
+      source_ref:
+        description: 'Branch, tag, or commit SHA; use latest-stable for stable'
+        required: false
+        default: ''
+      force_rebuild:
+        description: 'Build even if this source commit was already built'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      version_name:
+        description: 'Optional VERSION_NAME override'
+        required: false
+        default: ''
+      app_version_code_prefix:
+        description: 'Prefix prepended to APK versionCode for direct installation'
+        required: false
+        default: '99999'
+      retention_days:
+        description: 'Artifact retention days'
+        required: false
+        default: '30'
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: installerx-packageinstaller-${{ github.event.pull_request.number || github.ref_name || 'scheduled' }}
+  cancel-in-progress: false
+
+jobs:
+  pr-debug:
+    name: PR build and test check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          build-scan-terms-of-use-url: https://gradle.com/help/legal-terms-of-use
+          build-scan-terms-of-use-agree: 'yes'
+          build-scan-publish: false
+          cache-read-only: true
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Build preview debug APKs
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_CODE_PREFIX: ${{ inputs.app_version_code_prefix || '99999' }}
+        run: ./gradlew assembleOnlinePreviewDebug assembleOfflinePreviewDebug -PAPP_ID="com.rosan.installer.x.revived.test"
+
+      - name: Upload Online Debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-online-debug-apk-${{ github.event.pull_request.head.sha || github.sha }}
+          path: app/build/outputs/apk/onlinePreview/debug/*.apk
+          retention-days: 7
+          archive: false
+
+      - name: Upload Offline Debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-offline-debug-apk-${{ github.event.pull_request.head.sha || github.sha }}
+          path: app/build/outputs/apk/offlinePreview/debug/*.apk
+          retention-days: 7
+          archive: false
+
+  codeql:
+    name: CodeQL
+    if: >
+      github.event_name == 'pull_request' && github.head_ref != 'weblate-dev'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language:
+          - java-kotlin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+
+  packageinstaller-all-release:
+    name: Release PackageInstaller ${{ matrix.channel }}
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'all-release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: preview
+            level: Preview
+            default_ref: main
+          - channel: stable
+            level: Stable
+            default_ref: latest-stable
+          - channel: unstable
+            level: Unstable
+            default_ref: dev
+    steps:
+      - name: Resolve source
+        id: source
+        env:
+          SOURCE_REPOSITORY: ${{ inputs.source_repository || 'wxxsfxyzm/InstallerX-Revived' }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          DEFAULT_REF: ${{ matrix.default_ref }}
+          CHANNEL: ${{ matrix.channel }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REQUESTED_REF="${SOURCE_REF:-$DEFAULT_REF}"
+          RESOLVED_REF="$REQUESTED_REF"
+          RESOLVED_VERSION="$VERSION_NAME"
+
+          resolve_successful_workflow_sha() {
+            local workflow="$1"
+            local branch="$2"
+            local response
+            local sha
+
+            local api_url="https://api.github.com/repos/${SOURCE_REPOSITORY}/actions/workflows/${workflow}/runs?branch=${branch}&status=success&per_page=1"
+            local headers=(
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28"
+            )
+
+            if [ -n "${GH_TOKEN:-}" ] && response="$(curl --fail --silent --location \
+              "${headers[@]}" -H "Authorization: Bearer ${GH_TOKEN}" "$api_url" 2>/dev/null)"; then
+              :
+            else
+              response="$(curl --fail --silent --show-error --location "${headers[@]}" "$api_url")"
+            fi
+            sha="$(python3 -c 'import json,sys; runs=json.load(sys.stdin).get("workflow_runs", []); print(runs[0].get("head_sha", "") if runs else "")' <<< "$response")"
+
+            if [ -z "$sha" ]; then
+              echo "ERROR: No successful ${workflow} run found for ${SOURCE_REPOSITORY}:${branch}." >&2
+              return 1
+            fi
+
+            printf '%s\n' "$sha"
+          }
+
+          if [ -z "$SOURCE_REF" ] && [ "$SOURCE_REPOSITORY" = "wxxsfxyzm/InstallerX-Revived" ]; then
+            case "$CHANNEL" in
+              preview)
+                RESOLVED_REF="$(resolve_successful_workflow_sha auto-preview-release.yml main)"
+                ;;
+              unstable)
+                RESOLVED_REF="$(resolve_successful_workflow_sha auto-preview-dev.yml dev)"
+                ;;
+            esac
+          fi
+
+          if [ "$CHANNEL" = "stable" ] && { [ -z "$RESOLVED_REF" ] || [ "$RESOLVED_REF" = "latest-stable" ]; }; then
+            RESOLVED_REF="$(git ls-remote --tags --refs "https://github.com/${SOURCE_REPOSITORY}.git" \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+              | sort -V \
+              | tail -n 1)"
+
+            if [ -z "$RESOLVED_REF" ]; then
+              echo "ERROR: Could not resolve a stable tag from ${SOURCE_REPOSITORY}."
+              exit 1
+            fi
+
+            if [ -z "$RESOLVED_VERSION" ]; then
+              RESOLVED_VERSION="$RESOLVED_REF"
+            fi
+          fi
+
+          echo "repository=${SOURCE_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "ref=${RESOLVED_REF}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${RESOLVED_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${CHANNEL} source: ${SOURCE_REPOSITORY}@${RESOLVED_REF}"
+
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ steps.source.outputs.repository }}
+          fetch-depth: 0
+          ref: ${{ steps.source.outputs.ref }}
+
+      - name: Checkout CI scripts
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .ci-workflow
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Prepare release metadata
+        id: meta
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          LEVEL: ${{ matrix.level }}
+          RESOLVED_REF: ${{ steps.source.outputs.ref }}
+          RESOLVED_VERSION: ${{ steps.source.outputs.version_name }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          VERSION_TAG="$(TZ=Asia/Hong_Kong date '+V%Y.%-m.%-d')"
+
+          if [ -n "${INPUT_VERSION_NAME:-}" ]; then
+            GRADLE_VERSION_NAME="$INPUT_VERSION_NAME"
+          elif [ "$CHANNEL" = "stable" ] && [ -n "${RESOLVED_VERSION:-}" ]; then
+            GRADLE_VERSION_NAME="$RESOLVED_VERSION"
+          elif [ "$CHANNEL" = "stable" ] && [[ "$RESOLVED_REF" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            GRADLE_VERSION_NAME="$RESOLVED_REF"
+          else
+            GRADLE_VERSION_NAME=""
+          fi
+
+          RELEASE_TAG="packageinstaller-online-${CHANNEL}-${VERSION_TAG}"
+
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+          echo "gradle_version_name=${GRADLE_VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "expected_assets<<EOF"
+            echo "InstallerX-Revived-online-${CHANNEL}-android-packageinstaller-${VERSION_TAG}.apk"
+            echo "InstallerX-Revived-online-${CHANNEL}-google-packageinstaller-${VERSION_TAG}.apk"
+            echo "AOSP-${VERSION_TAG}-online-${CHANNEL}.zip"
+            echo "Google-${VERSION_TAG}-online-${CHANNEL}.zip"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check existing local releases
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          EXPECTED_ASSETS: ${{ steps.meta.outputs.expected_assets }}
+        run: |
+          EXISTS=false
+          REASON_FILE="$(mktemp)"
+
+          if git ls-remote --exit-code --tags "https://github.com/${CURRENT_REPOSITORY}.git" "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            EXISTS=true
+            echo "tag ${RELEASE_TAG} already exists in ${CURRENT_REPOSITORY}" >> "$REASON_FILE"
+          fi
+
+          RELEASE_ASSETS="$(gh release view "$RELEASE_TAG" -R "$CURRENT_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          ALL_RELEASE_ASSETS="$(gh api --paginate "repos/${CURRENT_REPOSITORY}/releases?per_page=100" --jq '.[].assets[].name' 2>/dev/null || true)"
+
+          while IFS= read -r EXPECTED_ASSET; do
+            [ -z "$EXPECTED_ASSET" ] && continue
+            if printf '%s\n' "$RELEASE_ASSETS" "$ALL_RELEASE_ASSETS" | grep -Fxq "$EXPECTED_ASSET"; then
+              EXISTS=true
+              echo "asset ${EXPECTED_ASSET} already exists in ${CURRENT_REPOSITORY}" >> "$REASON_FILE"
+            fi
+          done <<< "$EXPECTED_ASSETS"
+
+          {
+            echo "exists=${EXISTS}"
+            echo "reason<<EOF"
+            sort -u "$REASON_FILE"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$EXISTS" = "true" ]; then
+            echo "Skipping ${RELEASE_TAG}; existing release/tag/assets found:"
+            sort -u "$REASON_FILE"
+          fi
+
+      - name: Set up JDK 25
+        if: steps.existing.outputs.exists != 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Use CI-provided JDK for Gradle
+        if: steps.existing.outputs.exists != 'true'
+        run: rm -f gradle/gradle-daemon-jvm.properties
+
+      - name: Setup Gradle
+        if: steps.existing.outputs.exists != 'true'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          build-scan-terms-of-use-url: https://gradle.com/help/legal-terms-of-use
+          build-scan-terms-of-use-agree: 'yes'
+          build-scan-publish: false
+          cache-read-only: true
+          cache-encryption-key: ${{ secrets.GRADLE_CACHE_ENCRYPTION_KEY }}
+
+      - name: Decode and set up signing key
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          SIGNING_KEY_STORE_BASE64: ${{ secrets.SIGNING_KEY_STORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -z "${SIGNING_STORE_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_STORE_BASE64:-}" ] || [ -z "${SIGNING_KEY_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_ALIAS:-}" ]; then
+            echo "Signing secrets are incomplete. The project will fall back to the debug keystore."
+            exit 0
+          fi
+          mkdir -p keystore
+          echo "${SIGNING_KEY_STORE_BASE64}" | base64 --decode > keystore/carlyu.jks
+          echo "storeFile=keystore/carlyu.jks" > keystore.properties
+          echo "keyAlias=${SIGNING_KEY_ALIAS}" >> keystore.properties
+          echo "keyPassword=${SIGNING_KEY_PASSWORD}" >> keystore.properties
+          echo "storePassword=${SIGNING_STORE_PASSWORD}" >> keystore.properties
+
+      - name: Grant execute permission for gradlew
+        if: steps.existing.outputs.exists != 'true'
+        run: chmod +x ./gradlew
+
+      - name: Inject CI versionCode prefix support
+        if: steps.existing.outputs.exists != 'true'
+        run: python3 .ci-workflow/.github/scripts/inject-version-code-prefix.py
+
+      - name: Build release assets
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          LEVEL: ${{ matrix.level }}
+          VERSION_TAG: ${{ steps.meta.outputs.version_tag }}
+          GRADLE_VERSION_NAME: ${{ steps.meta.outputs.gradle_version_name }}
+          VERSION_CODE_PREFIX: ${{ inputs.app_version_code_prefix || '99999' }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-output
+          VERSION_ARGS=()
+          if [ -n "${GRADLE_VERSION_NAME:-}" ]; then
+            VERSION_ARGS=(-PVERSION_NAME="${GRADLE_VERSION_NAME}")
+          fi
+
+          for ITEM in \
+            "AOSP:android-packageinstaller:com.android.packageinstaller" \
+            "Google:google-packageinstaller:com.google.android.packageinstaller"
+          do
+            MODULE_VARIANT="${ITEM%%:*}"
+            REST="${ITEM#*:}"
+            ARTIFACT_SUFFIX="${REST%%:*}"
+            APP_ID="${REST#*:}"
+
+            ./gradlew clean "assembleOnline${LEVEL}Release" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
+
+            APK_DIR="app/build/outputs/apk/online${LEVEL}/release"
+            ORIGINAL_APK="$(find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" | head -n 1)"
+
+            if [ -z "$ORIGINAL_APK" ]; then
+              echo "ERROR: APK not found in $APK_DIR."
+              ls -R app/build/outputs/apk || true
+              exit 1
+            fi
+
+            APK_NAME="InstallerX-Revived-online-${CHANNEL}-${ARTIFACT_SUFFIX}-${VERSION_TAG}.apk"
+            APK_PATH="release-output/${APK_NAME}"
+            cp "$ORIGINAL_APK" "$APK_PATH"
+
+            APK_PATH="$APK_PATH" \
+              APP_ID="$APP_ID" \
+              MODULE_VARIANT="$MODULE_VARIANT" \
+              VERSION_TAG="$VERSION_TAG" \
+              CHANNEL="$CHANNEL" \
+              GITHUB_OUTPUT= \
+              bash .ci-workflow/.github/scripts/build-packageinstaller-module.sh
+
+            cp "module-output/${MODULE_VARIANT}-${VERSION_TAG}-online-${CHANNEL}.zip" release-output/
+          done
+
+      - name: Upload release bundle artifact
+        if: steps.existing.outputs.exists != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: packageinstaller-${{ matrix.channel }}-${{ steps.meta.outputs.version_tag }}-release-assets
+          path: release-output/*
+          retention-days: ${{ inputs.retention_days || '30' }}
+
+      - name: Create PackageInstaller release
+        if: steps.existing.outputs.exists != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          name: PackageInstaller ${{ matrix.channel }} ${{ steps.meta.outputs.version_tag }}
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ matrix.channel != 'stable' }}
+          make_latest: ${{ matrix.channel == 'stable' }}
+          body: |
+            Automated PackageInstaller ${{ matrix.channel }} release.
+
+            Source: `${{ steps.source.outputs.repository }}@${{ steps.meta.outputs.source_sha }}`
+            Source ref: `${{ steps.source.outputs.ref }}`
+            APK versionCode is prefixed with `${{ inputs.app_version_code_prefix || '99999' }}` for direct installation.
+
+            This workflow checks `${{ github.repository }}` for existing matching tags or assets before publishing.
+          files: release-output/*
+
+  packageinstaller-preflight:
+    name: PackageInstaller preflight
+    if: >
+      (github.event_name == 'schedule' && github.event.schedule == '30 17 * * *') ||
+      (github.event_name == 'workflow_dispatch' && contains(fromJSON('["preview-release","stable-release","unstable-release"]'), inputs.target))
+    runs-on: ubuntu-latest
+    outputs:
+      cache_hit: ${{ steps.restore-marker.outputs.cache-hit }}
+      should_build: ${{ steps.decision.outputs.should_build }}
+      source_repository: ${{ steps.source.outputs.repository }}
+      source_ref: ${{ steps.stable-ref.outputs.ref }}
+      upstream_sha: ${{ steps.sha.outputs.upstream_sha }}
+      version_name: ${{ steps.stable-ref.outputs.version_name }}
+      version_tag: ${{ steps.metadata.outputs.version_tag }}
+      short_sha: ${{ steps.metadata.outputs.short_sha }}
+      retention_days: ${{ steps.source.outputs.retention_days }}
+      channel: ${{ steps.source.outputs.channel }}
+      level: ${{ steps.source.outputs.level }}
+      version_code_prefix: ${{ steps.source.outputs.version_code_prefix }}
+    steps:
+      - name: Resolve source
+        id: source
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_RETENTION_DAYS: ${{ inputs.retention_days }}
+          INPUT_VERSION_CODE_PREFIX: ${{ inputs.app_version_code_prefix }}
+        run: |
+          CHANNEL="preview"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$INPUT_TARGET" in
+              "preview-release") CHANNEL="preview" ;;
+              "stable-release") CHANNEL="stable" ;;
+              "unstable-release") CHANNEL="unstable" ;;
+              *) echo "Unsupported manual target: $INPUT_TARGET"; exit 1 ;;
+            esac
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            case "$EVENT_SCHEDULE" in
+              "30 17 * * *") CHANNEL="preview" ;;
+              *) echo "Unsupported schedule: $EVENT_SCHEDULE"; exit 1 ;;
+            esac
+          fi
+
+          case "$CHANNEL" in
+            preview)
+              LEVEL="Preview"
+              DEFAULT_REF="main"
+              ;;
+            stable)
+              LEVEL="Stable"
+              DEFAULT_REF="latest-stable"
+              ;;
+            unstable)
+              LEVEL="Unstable"
+              DEFAULT_REF="dev"
+              ;;
+            *)
+              echo "Unsupported release channel: $CHANNEL"
+              exit 1
+              ;;
+          esac
+
+          echo "repository=${INPUT_SOURCE_REPOSITORY:-wxxsfxyzm/InstallerX-Revived}" >> "$GITHUB_OUTPUT"
+          echo "requested_ref=${INPUT_SOURCE_REF:-$DEFAULT_REF}" >> "$GITHUB_OUTPUT"
+          echo "explicit_ref=${INPUT_SOURCE_REF:-}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${INPUT_VERSION_NAME:-}" >> "$GITHUB_OUTPUT"
+          echo "retention_days=${INPUT_RETENTION_DAYS:-30}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "level=${LEVEL}" >> "$GITHUB_OUTPUT"
+          echo "version_code_prefix=${INPUT_VERSION_CODE_PREFIX:-99999}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve stable ref
+        id: stable-ref
+        env:
+          SOURCE_REPOSITORY: ${{ steps.source.outputs.repository }}
+          REQUESTED_REF: ${{ steps.source.outputs.requested_ref }}
+          EXPLICIT_REF: ${{ steps.source.outputs.explicit_ref }}
+          VERSION_NAME: ${{ steps.source.outputs.version_name }}
+          CHANNEL: ${{ steps.source.outputs.channel }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RESOLVED_REF="${REQUESTED_REF}"
+          RESOLVED_VERSION="${VERSION_NAME}"
+
+          resolve_successful_workflow_sha() {
+            local workflow="$1"
+            local branch="$2"
+            local response
+            local sha
+
+            local api_url="https://api.github.com/repos/${SOURCE_REPOSITORY}/actions/workflows/${workflow}/runs?branch=${branch}&status=success&per_page=1"
+            local headers=(
+              -H "Accept: application/vnd.github+json"
+              -H "X-GitHub-Api-Version: 2022-11-28"
+            )
+
+            if [ -n "${GH_TOKEN:-}" ] && response="$(curl --fail --silent --location \
+              "${headers[@]}" -H "Authorization: Bearer ${GH_TOKEN}" "$api_url" 2>/dev/null)"; then
+              :
+            else
+              response="$(curl --fail --silent --show-error --location "${headers[@]}" "$api_url")"
+            fi
+            sha="$(python3 -c 'import json,sys; runs=json.load(sys.stdin).get("workflow_runs", []); print(runs[0].get("head_sha", "") if runs else "")' <<< "$response")"
+
+            if [ -z "$sha" ]; then
+              echo "ERROR: No successful ${workflow} run found for ${SOURCE_REPOSITORY}:${branch}." >&2
+              return 1
+            fi
+
+            printf '%s\n' "$sha"
+          }
+
+          if [ -z "$EXPLICIT_REF" ] && [ "$SOURCE_REPOSITORY" = "wxxsfxyzm/InstallerX-Revived" ]; then
+            case "$CHANNEL" in
+              preview)
+                RESOLVED_REF="$(resolve_successful_workflow_sha auto-preview-release.yml main)"
+                ;;
+              unstable)
+                RESOLVED_REF="$(resolve_successful_workflow_sha auto-preview-dev.yml dev)"
+                ;;
+            esac
+          fi
+
+          if [ "$CHANNEL" = "stable" ] && { [ -z "$RESOLVED_REF" ] || [ "$RESOLVED_REF" = "latest-stable" ]; }; then
+            RESOLVED_REF="$(git ls-remote --tags --refs "https://github.com/${SOURCE_REPOSITORY}.git" \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+              | sort -V \
+              | tail -n 1)"
+
+            if [ -z "$RESOLVED_REF" ]; then
+              echo "ERROR: Could not resolve a stable tag from ${SOURCE_REPOSITORY}."
+              exit 1
+            fi
+
+            if [ -z "$RESOLVED_VERSION" ]; then
+              RESOLVED_VERSION="$RESOLVED_REF"
+            fi
+          fi
+
+          echo "ref=${RESOLVED_REF}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${RESOLVED_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${CHANNEL} source: ${SOURCE_REPOSITORY}@${RESOLVED_REF}"
+
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ steps.source.outputs.repository }}
+          fetch-depth: 1
+          ref: ${{ steps.stable-ref.outputs.ref }}
+
+      - name: Get source commit
+        id: sha
+        run: echo "upstream_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare PackageInstaller metadata
+        id: metadata
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          VERSION_TAG="$(TZ=Asia/Hong_Kong date '+V%Y.%-m.%-d')"
+
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore successful-build marker
+        id: restore-marker
+        uses: actions/cache/restore@v6
+        with:
+          path: .ci-cache/packageinstaller-online-${{ steps.source.outputs.channel }}
+          key: packageinstaller-online-${{ steps.source.outputs.channel }}-${{ steps.sha.outputs.upstream_sha }}
+
+      - name: Decide whether to build
+        id: decision
+        env:
+          CACHE_HIT: ${{ steps.restore-marker.outputs.cache-hit }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          SHOULD_BUILD=true
+
+          if [ "${CACHE_HIT}" = "true" ]; then
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              SHOULD_BUILD=false
+            elif [ "${FORCE_REBUILD:-false}" != "true" ]; then
+              SHOULD_BUILD=false
+            fi
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Source commit: ${{ steps.sha.outputs.upstream_sha }}"
+          echo "Cache hit: ${CACHE_HIT:-false}"
+          echo "Should build: ${SHOULD_BUILD}"
+
+  packageinstaller-build:
+    name: PackageInstaller ${{ needs.packageinstaller-preflight.outputs.channel }} / ${{ matrix.label }}
+    needs: packageinstaller-preflight
+    if: needs.packageinstaller-preflight.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: AOSP Package Installer
+            module_variant: AOSP
+            artifact_suffix: android-packageinstaller
+            app_id: com.android.packageinstaller
+          - label: Google Package Installer
+            module_variant: Google
+            artifact_suffix: google-packageinstaller
+            app_id: com.google.android.packageinstaller
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.packageinstaller-preflight.outputs.source_repository }}
+          fetch-depth: 0
+          ref: ${{ needs.packageinstaller-preflight.outputs.upstream_sha }}
+
+      - name: Checkout CI scripts
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .ci-workflow
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Inject CI versionCode prefix support
+        run: python3 .ci-workflow/.github/scripts/inject-version-code-prefix.py
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Use CI-provided JDK for Gradle
+        run: rm -f gradle/gradle-daemon-jvm.properties
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          build-scan-terms-of-use-url: https://gradle.com/help/legal-terms-of-use
+          build-scan-terms-of-use-agree: 'yes'
+          build-scan-publish: false
+          cache-read-only: ${{ github.ref_name != 'main' }}
+          cache-encryption-key: ${{ secrets.GRADLE_CACHE_ENCRYPTION_KEY }}
+
+      - name: Decode and set up signing key
+        env:
+          SIGNING_KEY_STORE_BASE64: ${{ secrets.SIGNING_KEY_STORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -z "${SIGNING_STORE_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_STORE_BASE64:-}" ] || [ -z "${SIGNING_KEY_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_ALIAS:-}" ]; then
+            echo "Signing secrets are incomplete. The project will fall back to the debug keystore."
+            exit 0
+          fi
+          mkdir -p keystore
+          echo "${SIGNING_KEY_STORE_BASE64}" | base64 --decode > keystore/carlyu.jks
+          echo "storeFile=keystore/carlyu.jks" > keystore.properties
+          echo "keyAlias=${SIGNING_KEY_ALIAS}" >> keystore.properties
+          echo "keyPassword=${SIGNING_KEY_PASSWORD}" >> keystore.properties
+          echo "storePassword=${SIGNING_STORE_PASSWORD}" >> keystore.properties
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Build online PackageInstaller APK
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_ID: ${{ matrix.app_id }}
+          VERSION_NAME: ${{ needs.packageinstaller-preflight.outputs.version_name }}
+          VERSION_CODE_PREFIX: ${{ needs.packageinstaller-preflight.outputs.version_code_prefix }}
+          LEVEL: ${{ needs.packageinstaller-preflight.outputs.level }}
+        run: |
+          VERSION_ARGS=()
+          if [ -n "${VERSION_NAME:-}" ]; then
+            VERSION_ARGS=(-PVERSION_NAME="${VERSION_NAME}")
+          fi
+
+          ./gradlew "assembleOnline${LEVEL}Release" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
+
+      - name: Rename APK
+        id: apk
+        env:
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          APP_ID: ${{ matrix.app_id }}
+          VERSION_TAG: ${{ needs.packageinstaller-preflight.outputs.version_tag }}
+          LEVEL: ${{ needs.packageinstaller-preflight.outputs.level }}
+          CHANNEL: ${{ needs.packageinstaller-preflight.outputs.channel }}
+        run: |
+          APK_DIR="app/build/outputs/apk/online${LEVEL}/release"
+          ORIGINAL_APK=$(find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" | head -n 1)
+
+          if [ -z "$ORIGINAL_APK" ]; then
+            echo "ERROR: APK not found in $APK_DIR."
+            ls -R app/build/outputs/apk || true
+            exit 1
+          fi
+
+          SAFE_APP_ID="${APP_ID//./-}"
+          NEW_APK_NAME="InstallerX-Revived-online-${CHANNEL}-${ARTIFACT_SUFFIX}-${VERSION_TAG}.apk"
+          NEW_APK_PATH="${APK_DIR}/${NEW_APK_NAME}"
+          mv "$ORIGINAL_APK" "$NEW_APK_PATH"
+
+          echo "apk_path=${NEW_APK_PATH}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${NEW_APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "safe_app_id=${SAFE_APP_ID}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build module ZIP
+        id: module
+        env:
+          APK_PATH: ${{ steps.apk.outputs.apk_path }}
+          APP_ID: ${{ matrix.app_id }}
+          MODULE_VARIANT: ${{ matrix.module_variant }}
+          VERSION_TAG: ${{ steps.apk.outputs.version_tag }}
+          CHANNEL: ${{ needs.packageinstaller-preflight.outputs.channel }}
+        run: bash .ci-workflow/.github/scripts/build-packageinstaller-module.sh
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.apk.outputs.safe_app_id }}-online-${{ needs.packageinstaller-preflight.outputs.channel }}-apk
+          path: ${{ steps.apk.outputs.apk_path }}
+          retention-days: ${{ needs.packageinstaller-preflight.outputs.retention_days }}
+
+      - name: Upload module ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.module_variant }}-${{ steps.apk.outputs.version_tag }}-online-${{ needs.packageinstaller-preflight.outputs.channel }}-module
+          path: ${{ steps.module.outputs.module_path }}
+          retention-days: ${{ needs.packageinstaller-preflight.outputs.retention_days }}
+
+  packageinstaller-release:
+    name: Release PackageInstaller ${{ needs.packageinstaller-preflight.outputs.channel }}
+    needs:
+      - packageinstaller-preflight
+      - packageinstaller-build
+    if: needs.packageinstaller-preflight.outputs.should_build == 'true' && success()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      packages: read
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v7
+        with:
+          pattern: '*online-${{ needs.packageinstaller-preflight.outputs.channel }}*'
+          path: release-output
+          merge-multiple: true
+
+      - name: Prepare release metadata
+        id: meta
+        env:
+          CHANNEL: ${{ needs.packageinstaller-preflight.outputs.channel }}
+          VERSION_TAG: ${{ needs.packageinstaller-preflight.outputs.version_tag }}
+          SOURCE_REPOSITORY: ${{ needs.packageinstaller-preflight.outputs.source_repository }}
+          SOURCE_REF: ${{ needs.packageinstaller-preflight.outputs.source_ref }}
+          SOURCE_SHA: ${{ needs.packageinstaller-preflight.outputs.upstream_sha }}
+          SHORT_SHA: ${{ needs.packageinstaller-preflight.outputs.short_sha }}
+        run: |
+          BUILD_TIME_HKT="$(TZ=Asia/Hong_Kong date '+%Y-%m-%d %H:%M:%S HKT')"
+          RELEASE_TAG="packageinstaller-online-${CHANNEL}-${VERSION_TAG}"
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_time_hkt=${BUILD_TIME_HKT}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "expected_assets<<EOF"
+            echo "InstallerX-Revived-online-${CHANNEL}-android-packageinstaller-${VERSION_TAG}.apk"
+            echo "InstallerX-Revived-online-${CHANNEL}-google-packageinstaller-${VERSION_TAG}.apk"
+            echo "AOSP-${VERSION_TAG}-online-${CHANNEL}.zip"
+            echo "Google-${VERSION_TAG}-online-${CHANNEL}.zip"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag: ${RELEASE_TAG}"
+          echo "Build time: ${BUILD_TIME_HKT}"
+          echo "Source: ${SOURCE_REPOSITORY}@${SOURCE_SHA}"
+          echo "Source ref: ${SOURCE_REF}"
+          echo "Short SHA: ${SHORT_SHA}"
+
+      - name: Verify release assets
+        env:
+          EXPECTED_ASSETS: ${{ steps.meta.outputs.expected_assets }}
+        run: |
+          ls -la release-output
+
+          while IFS= read -r EXPECTED_ASSET; do
+            [ -z "$EXPECTED_ASSET" ] && continue
+            if [ ! -f "release-output/${EXPECTED_ASSET}" ]; then
+              echo "ERROR: Missing expected release asset: ${EXPECTED_ASSET}"
+              exit 1
+            fi
+          done <<< "$EXPECTED_ASSETS"
+
+      - name: Check existing local release
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          EXPECTED_ASSETS: ${{ steps.meta.outputs.expected_assets }}
+        run: |
+          EXISTS=false
+          REASON_FILE="$(mktemp)"
+
+          if git ls-remote --exit-code --tags "https://github.com/${CURRENT_REPOSITORY}.git" "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            EXISTS=true
+            echo "tag ${RELEASE_TAG} already exists in ${CURRENT_REPOSITORY}" >> "$REASON_FILE"
+          fi
+
+          RELEASE_ASSETS="$(gh release view "$RELEASE_TAG" -R "$CURRENT_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          ALL_RELEASE_ASSETS="$(gh api --paginate "repos/${CURRENT_REPOSITORY}/releases?per_page=100" --jq '.[].assets[].name' 2>/dev/null || true)"
+
+          while IFS= read -r EXPECTED_ASSET; do
+            [ -z "$EXPECTED_ASSET" ] && continue
+            if printf '%s\n' "$RELEASE_ASSETS" "$ALL_RELEASE_ASSETS" | grep -Fxq "$EXPECTED_ASSET"; then
+              EXISTS=true
+              echo "asset ${EXPECTED_ASSET} already exists in ${CURRENT_REPOSITORY}" >> "$REASON_FILE"
+            fi
+          done <<< "$EXPECTED_ASSETS"
+
+          {
+            echo "exists=${EXISTS}"
+            echo "reason<<EOF"
+            sort -u "$REASON_FILE"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$EXISTS" = "true" ]; then
+            echo "Skipping ${RELEASE_TAG}; existing release/tag/assets found:"
+            sort -u "$REASON_FILE"
+          fi
+
+      - name: Create PackageInstaller release
+        if: steps.existing.outputs.exists != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          name: PackageInstaller ${{ needs.packageinstaller-preflight.outputs.channel }} ${{ needs.packageinstaller-preflight.outputs.version_tag }} (${{ steps.meta.outputs.build_time_hkt }})
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.packageinstaller-preflight.outputs.channel != 'stable' }}
+          make_latest: ${{ needs.packageinstaller-preflight.outputs.channel == 'stable' }}
+          body: |
+            Automated PackageInstaller ${{ needs.packageinstaller-preflight.outputs.channel }} release.
+
+            Build time: `${{ steps.meta.outputs.build_time_hkt }}`
+            Source: `${{ needs.packageinstaller-preflight.outputs.source_repository }}@${{ needs.packageinstaller-preflight.outputs.upstream_sha }}`
+            Source ref: `${{ needs.packageinstaller-preflight.outputs.source_ref }}`
+            APK versionCode is prefixed with `${{ needs.packageinstaller-preflight.outputs.version_code_prefix }}` for direct installation.
+
+            This workflow checks `${{ github.repository }}` for existing matching tags or assets before publishing.
+          files: release-output/*
+
+  packageinstaller-remember-success:
+    name: Remember PackageInstaller source commit
+    needs:
+      - packageinstaller-preflight
+      - packageinstaller-build
+      - packageinstaller-release
+    if: >
+      needs.packageinstaller-preflight.outputs.should_build == 'true' &&
+      needs.packageinstaller-preflight.outputs.cache_hit != 'true' &&
+      success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create successful-build marker
+        run: |
+          mkdir -p ".ci-cache/packageinstaller-online-${{ needs.packageinstaller-preflight.outputs.channel }}"
+          echo "${{ needs.packageinstaller-preflight.outputs.upstream_sha }}" > ".ci-cache/packageinstaller-online-${{ needs.packageinstaller-preflight.outputs.channel }}/source-sha"
+
+      - name: Save successful-build marker
+        uses: actions/cache/save@v6
+        with:
+          path: .ci-cache/packageinstaller-online-${{ needs.packageinstaller-preflight.outputs.channel }}
+          key: packageinstaller-online-${{ needs.packageinstaller-preflight.outputs.channel }}-${{ needs.packageinstaller-preflight.outputs.upstream_sha }}
