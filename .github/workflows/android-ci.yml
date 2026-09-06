@@ -417,6 +417,13 @@ jobs:
             VERSION_ARGS=(-PVERSION_NAME="${GRADLE_VERSION_NAME}")
           fi
 
+          FLAVOR_PREFIX=""
+          if grep -Fq 'create("online")' app/build.gradle.kts; then
+            FLAVOR_PREFIX="Online"
+          fi
+          BUILD_TASK="assemble${FLAVOR_PREFIX}${LEVEL}Release"
+          echo "Using Gradle task: ${BUILD_TASK}"
+
           for ITEM in \
             "AOSP:android-packageinstaller:com.android.packageinstaller" \
             "Google:google-packageinstaller:com.google.android.packageinstaller"
@@ -426,10 +433,10 @@ jobs:
             ARTIFACT_SUFFIX="${REST%%:*}"
             APP_ID="${REST#*:}"
 
-            ./gradlew clean "assembleOnline${LEVEL}Release" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
+            ./gradlew clean "${BUILD_TASK}" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
 
-            APK_DIR="app/build/outputs/apk/online${LEVEL}/release"
-            ORIGINAL_APK="$(find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" | head -n 1)"
+            APK_DIR="app/build/outputs/apk"
+            ORIGINAL_APK="$(find "$APK_DIR" -type f -path '*/release/*.apk' -print -quit)"
 
             if [ -z "$ORIGINAL_APK" ]; then
               echo "ERROR: APK not found in $APK_DIR."
@@ -768,7 +775,14 @@ jobs:
             VERSION_ARGS=(-PVERSION_NAME="${VERSION_NAME}")
           fi
 
-          ./gradlew "assembleOnline${LEVEL}Release" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
+          FLAVOR_PREFIX=""
+          if grep -Fq 'create("online")' app/build.gradle.kts; then
+            FLAVOR_PREFIX="Online"
+          fi
+          BUILD_TASK="assemble${FLAVOR_PREFIX}${LEVEL}Release"
+          echo "Using Gradle task: ${BUILD_TASK}"
+
+          ./gradlew "${BUILD_TASK}" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
 
       - name: Rename APK
         id: apk
@@ -779,8 +793,8 @@ jobs:
           LEVEL: ${{ needs.packageinstaller-preflight.outputs.level }}
           CHANNEL: ${{ needs.packageinstaller-preflight.outputs.channel }}
         run: |
-          APK_DIR="app/build/outputs/apk/online${LEVEL}/release"
-          ORIGINAL_APK=$(find "$APK_DIR" -maxdepth 1 -type f -name "*.apk" | head -n 1)
+          APK_DIR="app/build/outputs/apk"
+          ORIGINAL_APK=$(find "$APK_DIR" -type f -path '*/release/*.apk' -print -quit)
 
           if [ -z "$ORIGINAL_APK" ]; then
             echo "ERROR: APK not found in $APK_DIR."
