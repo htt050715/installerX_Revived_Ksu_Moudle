@@ -384,15 +384,30 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           if [ -z "${SIGNING_STORE_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_STORE_BASE64:-}" ] || [ -z "${SIGNING_KEY_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_ALIAS:-}" ]; then
-            echo "Signing secrets are incomplete. The project will fall back to the debug keystore."
-            exit 0
+            echo "::error::Signing secrets are incomplete. A release build requires the persistent release certificate."
+            exit 1
           fi
           mkdir -p keystore
-          echo "${SIGNING_KEY_STORE_BASE64}" | base64 --decode > keystore/carlyu.jks
-          echo "storeFile=keystore/carlyu.jks" > keystore.properties
+          if ! printf '%s' "${SIGNING_KEY_STORE_BASE64}" | base64 --decode > keystore/packageinstaller.p12; then
+            echo "::error::The signing keystore is not valid base64."
+            exit 1
+          fi
+          if [ ! -s keystore/packageinstaller.p12 ]; then
+            echo "::error::The decoded signing keystore is empty."
+            exit 1
+          fi
+          if ! keytool -list -keystore keystore/packageinstaller.p12 -storepass "${SIGNING_STORE_PASSWORD}" -alias "${SIGNING_KEY_ALIAS}" >/dev/null 2>&1; then
+            echo "::error::The signing keystore, alias, or credentials are invalid."
+            exit 1
+          fi
+          echo "storeFile=keystore/packageinstaller.p12" > keystore.properties
           echo "keyAlias=${SIGNING_KEY_ALIAS}" >> keystore.properties
           echo "keyPassword=${SIGNING_KEY_PASSWORD}" >> keystore.properties
           echo "storePassword=${SIGNING_STORE_PASSWORD}" >> keystore.properties
+          keytool -exportcert -keystore keystore/packageinstaller.p12 -storepass "${SIGNING_STORE_PASSWORD}" -alias "${SIGNING_KEY_ALIAS}" -file keystore/packageinstaller.cer >/dev/null 2>&1
+          EXPECTED_SIGNING_CERT_SHA256="$(sha256sum keystore/packageinstaller.cer | awk '{print tolower($1)}')"
+          echo "EXPECTED_SIGNING_CERT_SHA256=${EXPECTED_SIGNING_CERT_SHA256}" >> "$GITHUB_ENV"
+          echo "Verified signing certificate SHA-256: ${EXPECTED_SIGNING_CERT_SHA256}"
 
       - name: Grant execute permission for gradlew
         if: steps.existing.outputs.exists != 'true'
@@ -446,6 +461,9 @@ jobs:
               ls -R app/build/outputs/apk || true
               exit 1
             fi
+
+            APK_PATH="$ORIGINAL_APK" \
+              bash .ci-workflow/.github/scripts/verify-packageinstaller-signing.sh
 
             APK_NAME="InstallerX-Revived-online-${CHANNEL}-${ARTIFACT_SUFFIX}-${VERSION_TAG}.apk"
             APK_PATH="release-output/${APK_NAME}"
@@ -754,15 +772,30 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           if [ -z "${SIGNING_STORE_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_STORE_BASE64:-}" ] || [ -z "${SIGNING_KEY_PASSWORD:-}" ] || [ -z "${SIGNING_KEY_ALIAS:-}" ]; then
-            echo "Signing secrets are incomplete. The project will fall back to the debug keystore."
-            exit 0
+            echo "::error::Signing secrets are incomplete. A release build requires the persistent release certificate."
+            exit 1
           fi
           mkdir -p keystore
-          echo "${SIGNING_KEY_STORE_BASE64}" | base64 --decode > keystore/carlyu.jks
-          echo "storeFile=keystore/carlyu.jks" > keystore.properties
+          if ! printf '%s' "${SIGNING_KEY_STORE_BASE64}" | base64 --decode > keystore/packageinstaller.p12; then
+            echo "::error::The signing keystore is not valid base64."
+            exit 1
+          fi
+          if [ ! -s keystore/packageinstaller.p12 ]; then
+            echo "::error::The decoded signing keystore is empty."
+            exit 1
+          fi
+          if ! keytool -list -keystore keystore/packageinstaller.p12 -storepass "${SIGNING_STORE_PASSWORD}" -alias "${SIGNING_KEY_ALIAS}" >/dev/null 2>&1; then
+            echo "::error::The signing keystore, alias, or credentials are invalid."
+            exit 1
+          fi
+          echo "storeFile=keystore/packageinstaller.p12" > keystore.properties
           echo "keyAlias=${SIGNING_KEY_ALIAS}" >> keystore.properties
           echo "keyPassword=${SIGNING_KEY_PASSWORD}" >> keystore.properties
           echo "storePassword=${SIGNING_STORE_PASSWORD}" >> keystore.properties
+          keytool -exportcert -keystore keystore/packageinstaller.p12 -storepass "${SIGNING_STORE_PASSWORD}" -alias "${SIGNING_KEY_ALIAS}" -file keystore/packageinstaller.cer >/dev/null 2>&1
+          EXPECTED_SIGNING_CERT_SHA256="$(sha256sum keystore/packageinstaller.cer | awk '{print tolower($1)}')"
+          echo "EXPECTED_SIGNING_CERT_SHA256=${EXPECTED_SIGNING_CERT_SHA256}" >> "$GITHUB_ENV"
+          echo "Verified signing certificate SHA-256: ${EXPECTED_SIGNING_CERT_SHA256}"
 
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
@@ -790,6 +823,15 @@ jobs:
 
           bash .ci-workflow/.github/scripts/run-packageinstaller-gradle.sh \
             "${BUILD_TASK}" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
+
+      - name: Verify APK signing certificate
+        run: |
+          APK_PATH="$(find app/build/outputs/apk -type f -path '*/release/*.apk' -print -quit)"
+          if [ -z "${APK_PATH}" ]; then
+            echo "::error::APK not found for signing verification."
+            exit 1
+          fi
+          APK_PATH="${APK_PATH}" bash .ci-workflow/.github/scripts/verify-packageinstaller-signing.sh
 
       - name: Rename APK
         id: apk
