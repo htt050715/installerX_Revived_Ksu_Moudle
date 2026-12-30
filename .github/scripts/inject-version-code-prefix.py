@@ -2,7 +2,13 @@ import re
 from pathlib import Path
 
 
-build_config = Path("build-plugins/src/main/kotlin/BuildConfig.kt")
+build_config = Path("build-logic/src/main/kotlin/BuildConfig.kt")
+if not build_config.is_file():
+    # Older previews and stable tags still use build-plugins.
+    build_config = Path("build-plugins/src/main/kotlin/BuildConfig.kt")
+if not build_config.is_file():
+    raise SystemExit("Could not find BuildConfig.kt in build-logic or build-plugins")
+
 app_gradle = Path("app/build.gradle.kts")
 
 version_code_helper = r'''
