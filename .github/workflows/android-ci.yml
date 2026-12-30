@@ -257,17 +257,19 @@ jobs:
           echo "Resolved ${CHANNEL} source: ${SOURCE_REPOSITORY}@${RESOLVED_REF}"
 
       - name: Checkout source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ steps.source.outputs.repository }}
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ steps.source.outputs.ref }}
 
       - name: Checkout CI scripts
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
+          persist-credentials: false
           path: .ci-workflow
           sparse-checkout: |
             .github/scripts
@@ -354,7 +356,7 @@ jobs:
 
       - name: Set up JDK 25
         if: steps.existing.outputs.exists != 'true'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: zulu
           java-version: '25'
@@ -365,7 +367,7 @@ jobs:
 
       - name: Setup Gradle
         if: steps.existing.outputs.exists != 'true'
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@v6.5.0
         with:
           build-scan-terms-of-use-url: https://gradle.com/help/legal-terms-of-use
           build-scan-terms-of-use-agree: 'yes'
@@ -433,7 +435,8 @@ jobs:
             ARTIFACT_SUFFIX="${REST%%:*}"
             APP_ID="${REST#*:}"
 
-            ./gradlew clean "${BUILD_TASK}" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
+            bash .ci-workflow/.github/scripts/run-packageinstaller-gradle.sh \
+              clean "${BUILD_TASK}" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
 
             APK_DIR="app/build/outputs/apk"
             ORIGINAL_APK="$(find "$APK_DIR" -type f -path '*/release/*.apk' -print -quit)"
@@ -461,7 +464,7 @@ jobs:
 
       - name: Upload release bundle artifact
         if: steps.existing.outputs.exists != 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: packageinstaller-${{ matrix.channel }}-${{ steps.meta.outputs.version_tag }}-release-assets
           path: release-output/*
@@ -469,7 +472,7 @@ jobs:
 
       - name: Create PackageInstaller release
         if: steps.existing.outputs.exists != 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.1.0
         with:
           name: PackageInstaller ${{ matrix.channel }} ${{ steps.meta.outputs.version_tag }}
           tag_name: ${{ steps.meta.outputs.release_tag }}
@@ -636,10 +639,11 @@ jobs:
           echo "Resolved ${CHANNEL} source: ${SOURCE_REPOSITORY}@${RESOLVED_REF}"
 
       - name: Checkout source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ steps.source.outputs.repository }}
           fetch-depth: 1
+          persist-credentials: false
           ref: ${{ steps.stable-ref.outputs.ref }}
 
       - name: Get source commit
@@ -703,17 +707,19 @@ jobs:
             app_id: com.google.android.packageinstaller
     steps:
       - name: Checkout source
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ needs.packageinstaller-preflight.outputs.source_repository }}
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ needs.packageinstaller-preflight.outputs.upstream_sha }}
 
       - name: Checkout CI scripts
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
+          persist-credentials: false
           path: .ci-workflow
           sparse-checkout: |
             .github/scripts
@@ -723,7 +729,7 @@ jobs:
         run: python3 .ci-workflow/.github/scripts/inject-version-code-prefix.py
 
       - name: Set up JDK 25
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6.3.0
         with:
           distribution: zulu
           java-version: '25'
@@ -732,7 +738,7 @@ jobs:
         run: rm -f gradle/gradle-daemon-jvm.properties
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@v6.5.0
         with:
           build-scan-terms-of-use-url: https://gradle.com/help/legal-terms-of-use
           build-scan-terms-of-use-agree: 'yes'
@@ -782,7 +788,8 @@ jobs:
           BUILD_TASK="assemble${FLAVOR_PREFIX}${LEVEL}Release"
           echo "Using Gradle task: ${BUILD_TASK}"
 
-          ./gradlew "${BUILD_TASK}" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
+          bash .ci-workflow/.github/scripts/run-packageinstaller-gradle.sh \
+            "${BUILD_TASK}" -PAPP_ID="${APP_ID}" "${VERSION_ARGS[@]}"
 
       - name: Rename APK
         id: apk
@@ -823,14 +830,14 @@ jobs:
         run: bash .ci-workflow/.github/scripts/build-packageinstaller-module.sh
 
       - name: Upload APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ steps.apk.outputs.safe_app_id }}-online-${{ needs.packageinstaller-preflight.outputs.channel }}-apk
           path: ${{ steps.apk.outputs.apk_path }}
           retention-days: ${{ needs.packageinstaller-preflight.outputs.retention_days }}
 
       - name: Upload module ZIP
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.module_variant }}-${{ steps.apk.outputs.version_tag }}-online-${{ needs.packageinstaller-preflight.outputs.channel }}-module
           path: ${{ steps.module.outputs.module_path }}
@@ -941,7 +948,7 @@ jobs:
 
       - name: Create PackageInstaller release
         if: steps.existing.outputs.exists != 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.1.0
         with:
           name: PackageInstaller ${{ needs.packageinstaller-preflight.outputs.channel }} ${{ needs.packageinstaller-preflight.outputs.version_tag }} (${{ steps.meta.outputs.build_time_hkt }})
           tag_name: ${{ steps.meta.outputs.release_tag }}
